@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"captcha/internal/model"
+	"captcha/internal/store"
 	"captcha/pkg/idgen"
 )
 
@@ -118,7 +119,7 @@ func (s *Service) VerifyCaptcha(id, input, ip string) (*model.VerificationRecord
 
 	// 已过期或已被验证/过期状态不可再校验（防重放）
 	if c.Status == model.CaptchaVerified {
-		_ = s.store.CreateVerification(rec)
+		persistVerificationRecord(s.store, rec)
 		return rec, model.NewValidationError("captcha", "验证码已使用")
 	}
 	if c.Status == model.CaptchaExpired || c.IsExpiredAt(now) {
@@ -126,14 +127,14 @@ func (s *Service) VerifyCaptcha(id, input, ip string) (*model.VerificationRecord
 			c.Status = model.CaptchaExpired
 			_ = s.store.UpdateCaptcha(c)
 		}
-		_ = s.store.CreateVerification(rec)
+		persistVerificationRecord(s.store, rec)
 		return rec, model.NewValidationError("captcha", "验证码已过期")
 	}
 
 	if c.Attempts >= scene.MaxAttempts {
 		c.Status = model.CaptchaExpired
 		_ = s.store.UpdateCaptcha(c)
-		_ = s.store.CreateVerification(rec)
+		persistVerificationRecord(s.store, rec)
 		return rec, model.NewValidationError("captcha", "尝试次数过多，验证码已失效")
 	}
 
@@ -162,13 +163,32 @@ func (s *Service) VerifyCaptcha(id, input, ip string) (*model.VerificationRecord
 	if err := s.store.UpdateCaptcha(c); err != nil {
 		return nil, err
 	}
-	if err := s.store.CreateVerification(rec); err != nil {
+	if err := persistVerificationRecord(s.store, rec); err != nil {
 		return nil, err
 	}
 	if !match {
 		return rec, model.NewValidationError("code", "验证码错误")
 	}
 	return rec, nil
+}
+
+// persistVerificationRecord 通过幂等重试落库校验记录。
+//
+// 复用稳定的重试幂等键（model.RetryWriteKey，仅与 captchaID 绑定）：
+//   - 第一次写入若因回执超时等原因返回临时错误，记录可能已实际落库；
+//   - 重试命中 CreateVerificationIfAbsent 的 first-write-wins 语义，归并为
+//     既有记录，不产生重复；
+//   - 重试成功后返回 nil，不再回放首次的临时错误。
+func persistVerificationRecord(st store.Store, rec *model.VerificationRecord) error {
+	if rec == nil {
+		return nil
+	}
+	return PersistVerificationWithRetry(rec.CaptchaID, func(key string) error {
+		// key 与 captchaID 稳定绑定；以 rec.ID 落库，命中已存在记录时返回
+		// 既有记录而不重复插入（first-write-wins），即视为已成功落库。
+		_, err := st.CreateVerificationIfAbsent(rec)
+		return err
+	})
 }
 
 // sceneCaseSensitive 优先读取规则的大小写配置，无规则时默认不区分。

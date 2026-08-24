@@ -28,6 +28,9 @@ type Store interface {
 	DeleteCaptcha(id string) error
 
 	CreateVerification(v *model.VerificationRecord) error
+	// CreateVerificationIfAbsent 幂等写入：ID 已存在则返回既有记录，否则插入。
+	// 供校验记录重试落库使用，避免重复写入。
+	CreateVerificationIfAbsent(v *model.VerificationRecord) (*model.VerificationRecord, error)
 	GetVerification(id string) (*model.VerificationRecord, error)
 	ListVerifications() []*model.VerificationRecord
 
